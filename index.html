@@ -76,6 +76,18 @@ body:has(#resultOverlay.on) #menuBtn{position:relative;z-index:50}
 .muted{color:var(--muted)}
 .small{font-size:13px;font-family:Verdana,sans-serif;line-height:1.6}
 .seg{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+/* display:flex above beats the UA stylesheet's [hidden]{display:none},
+   so a hidden suit row stayed visible — it showed four suit buttons
+   in the trump bar during round 1, the discard and the go-alone
+   prompt, pushing the real buttons below the fold on short phones. */
+.seg[hidden]{display:none !important}
+/* Same UA-override trap for the buttons themselves: .big-btn /
+   .ghost-btn set display:block, so el.hidden=true never hid the
+   Order / Pass / Go-alone buttons — all four stayed visible in
+   every trump phase, and the alone buttons were clickable (and
+   misleading) during trump 1. */
+.big-btn[hidden]{display:none !important}
+.ghost-btn[hidden]{display:none !important}
 .seg button{flex:1;min-width:96px;padding:12px 8px;border-radius:12px;border:2px solid rgba(255,255,255,.2);background:rgba(0,0,0,.28);color:var(--text);font-size:16px}
 .seg button.sel{border-color:var(--gold);background:#7a5f14;color:#fff}
 .seg button .n{font-size:26px;display:block;font-weight:bold}
@@ -1645,7 +1657,7 @@ function newDeal(){
   G.trick=[]; G.trickNo=1; G.phase='review';
   G.trump=null; G.turnedDown=null; G.maker=-1; G.alone=false; G.sittingOut=-1;
   G.dealId=makeDealId(); /* this deal's Ready taps must name this deal — see makeDealId */
-  if(typeof MP!=='undefined' && MP && MP.active && !MP.isHost){ MP._trumpSent=false; MP._trumpSentDealId=null; MP._discardSent=false; MP._discardSentDealId=null; }
+  if(typeof MP!=='undefined' && MP && MP.active && !MP.isHost){ MP._trumpSent=false; MP._trumpSentDealId=null; MP._aloneSent=false; MP._aloneSentDealId=null; MP._discardSent=false; MP._discardSentDealId=null; }
   G.current=-1; G.leader=-1;
   /* Multiplayer host: a fresh deal clears everyone's Ready taps. */
   if(typeof MP!=='undefined' && MP && MP.active && MP.isHost && typeof mpResetReady==='function') mpResetReady();
@@ -1841,6 +1853,24 @@ function makerAloneOrPlay(){
     } else {
       setMsg('<b>'+escHtml(G.players[m].name)+'</b> made '+suitName(G.trump)+' trump. Go alone for 4 points, or play with your partner?');
     }
+    /* Deadlock guard, host only, remote maker: a go-alone answer that
+       never arrives (dropped intent, stale client) would stall the
+       hand forever. After 90 seconds with no answer, default to
+       playing with the partner — the conservative choice — and move
+       on. The turn nudge fires at 30s, so the guest has a full minute
+       after the nudge to answer. The timer is inert unless the phase,
+       maker and deal are all still the ones it was armed for, so a
+       slow answer that already landed can never be overridden. */
+    if(G.players[m].remote && typeof MP!=='undefined' && MP && MP.active && MP.isHost){
+      (function(){
+        var aloneDeal=G.dealId, aloneMaker=m;
+        setTimeout(function(){
+          if(!G || G.phase!=='alone' || G.maker!==aloneMaker || G.dealId!==aloneDeal) return;
+          setMsg('<b>'+escHtml(G.players[aloneMaker].name)+'</b> didn\'t answer — playing with their partner.');
+          setAlone(false);
+        }, 90000);
+      })();
+    }
     scheduleAI();
     return;
   }
@@ -1853,10 +1883,13 @@ function aloneDecide(alone){
     toast('For this practice hand, play with your partner — tap "Play with partner". Going alone comes later.');
     return;
   }
+  /* The go-alone answer has its OWN sent flag: the trump flag must
+     never gate it — a guest maker ordered trump up moments earlier,
+     so sharing the flag meant the maker could never answer at all. */
   if(typeof MP!=='undefined' && MP && MP.active && !MP.isHost){
-    if(MP._trumpSent) return;
+    if(MP._aloneSent) return;
     mpSendIntent({type:'alone', alone:!!alone});
-    MP._trumpSent=true;
+    MP._aloneSent=true;
     renderAll();
     return;
   }
@@ -2385,7 +2418,10 @@ function renderAll(){
     tb.hidden = !showTb;
     if(showTb){
       var myTurnTb = (G.phase==='trump1'||G.phase==='trump2') ? G.current===0 : (G.phase==='discard' ? G.dealer===0 : G.maker===0);
-      var guestSent = (typeof MP!=='undefined' && MP && MP.active && !MP.isHost && MP._trumpSent);
+      /* Each decision has its own sent flag: the go-alone answer must
+         never be gated by the trump flag (a guest maker ordered trump
+         up moments earlier), and round 2 must not inherit round 1's. */
+      var guestSent = (typeof MP!=='undefined' && MP && MP.active && !MP.isHost) ? (G.phase==='alone' ? MP._aloneSent : MP._trumpSent) : false;
       var title=$('trumpTitle'), upEl=$('trumpUpcard'), sum=$('trumpSummary'), hint=$('trumpHint');
       var suitRow=$('trumpSuitRow'), orderBtn=$('orderUpBtn'), passBtn=$('passTrumpBtn'), aloneY=$('aloneYesBtn'), aloneN=$('aloneNoBtn');
       if(G.phase==='trump1'){
@@ -3115,7 +3151,7 @@ var MP={
   active:false, isHost:false, code:null, uid:null, mySeat:-1,
   db:null, roomRef:null, seats:null, meta:null,
   myCards:[], lastPub:null, lastPubJson:'', lastHandsJson:'', lastBackupJson:'',
-  readyMap:{}, _allReady:false, _readySent:false, _trumpSent:false, _trumpSentDealId:null, _discardSent:false, _discardSentDealId:null,
+  readyMap:{}, _allReady:false, _readySent:false, _trumpSent:false, _trumpSentDealId:null, _aloneSent:false, _aloneSentDealId:null, _discardSent:false, _discardSentDealId:null, _lastPubPhase:null,
   _resultShownKey:'', _intentSeq:0, _processedIntents:{}, listeners:[],
   presence:{}, awaySince:{}, hostUid:null, _presenceReady:false,
   _presenceTimer:null, _uiTimer:null, _takeoverBusy:false, _unknownHands:{},
@@ -4497,9 +4533,21 @@ function mpLoadSdk(){
     });
   }, Promise.resolve()).then(function(){
     if(!(window.firebase && window.firebase.database)) throw new Error('sdk');
+  }).catch(function(err){
+    /* A failed load must not poison later attempts: without this, the
+       rejected promise stays cached and every later mpLoadSdk call
+       (including the retry after a transient network blip) fails
+       instantly until the page is reloaded. */
+    mpSdkPromise=null;
+    throw err;
   });
   return mpSdkPromise;
 }
+/* Preload the Firebase SDK at page load, fire-and-forget: on a slow
+   connection the script download alone can eat most of a claim
+   timeout, so start it early — the lazy load in mpConnect stays as
+   the fallback if this fails or hasn't finished. */
+try{ mpLoadSdk().catch(function(){}); }catch(e){}
 function mpConnect(){
   return mpLoadSdk().then(function(){
     if(!MP.db){
@@ -5912,9 +5960,28 @@ function mpApplyPublicNow(pub){
   $('startScreen').classList.remove('on');
   $('gameScreen').classList.add('on');
   if($('lobbyOverlay').classList.contains('on')) $('lobbyOverlay').classList.remove('on');
+  /* Decision flags are per deal and per round: a new deal resets the
+     go-alone flag, and entering round 2 clears the trump flag so a
+     round-1 pass doesn't block a round-2 call. Done before renderAll
+     so the trump bar draws with the right buttons. */
+  if(pub.dealId && MP._aloneSentDealId!==pub.dealId){ MP._aloneSentDealId=pub.dealId; MP._aloneSent=false; }
+  if(MP._lastPubPhase==='trump1' && pub.phase==='trump2'){ MP._trumpSent=false; }
+  MP._lastPubPhase=pub.phase;
   renderAll();
   mpRenderPresenceUI();
   if(pub.msg) setMsg(mpSanitizeHtml(pub.msg));
+  /* The host publishes its own #msg, written from the host's point of
+     view. A guest mirroring it verbatim would read instructions meant
+     for the dealer or the maker ("You picked up the upcard…"). For
+     the two phases whose host text is second-person, the guest renders
+     its own perspective from the shared state instead. */
+  if(pub.phase==='discard' && G && G.players[G.dealer]){
+    if(G.dealer===0) setMsg('You picked up the upcard — tap one card in your hand to discard it.');
+    else setMsg('<b>'+escHtml(G.players[G.dealer].name)+'</b> picked up the upcard — waiting for their discard…');
+  } else if(pub.phase==='alone' && G && G.players[G.maker] && G.trump){
+    if(G.maker===0) setMsg('<b>'+escHtml(G.players[G.maker].name)+'</b> made '+suitName(G.trump)+' trump. Go alone for 4 points, or play with your partner?');
+    else setMsg('Waiting on <b>'+escHtml(G.players[G.maker].name)+'</b> — alone, or with their partner?');
+  }
   /* A new deal is a new trump decision: a decision sent for the deal
      before must not count as sent for this one. */
   if(pub.dealId && MP._trumpSentDealId!==pub.dealId){ MP._trumpSentDealId=pub.dealId; MP._trumpSent=false; }
@@ -6806,9 +6873,13 @@ $('inviteCloseBtn').addEventListener('click', function(){ $('inviteOverlay').cla
 'use strict';
 /* ================= Friends by game name (in-app, no phone number) =================
    Data model (top level of the same Realtime Database, next to euchreRooms/):
-     handles/{handle}            -> uid        (unique claim; a transaction
+     euchreHandles/{handle}      -> uid        (unique claim; a transaction
                                                 only succeeds if the name is
                                                 free or already this player's)
+   Euchre owns its names: euchreHandles is Euchre-only, separate from
+   Spades' shared handles node and from Hearts' heartsHandles — each
+   game checks names against its own node, so a name claimed in another
+   game never shows as taken here.
      profiles/{uid}              -> { handle, name, updatedAt }
      friendRequests/{toUid}/{fromUid}   -> { fromHandle, fromName, at }
          (an answer can ride this same node with accepted:true or
@@ -6820,9 +6891,9 @@ $('inviteCloseBtn').addEventListener('click', function(){ $('inviteOverlay').cla
           exact child node the recipient's per-player listener watches)
      friendAccepts/{toUid}/{fromUid}  -> { handle, name, since }
      friendDeclines/{toUid}/{fromUid} -> { at }
-   Search and the browsable directory both read the handles node with a
+   Search and the browsable directory both read the euchreHandles node with a
    key-ordered query (orderByKey), so the security rules need a read rule
-   on the handles node itself, not only on handles/{handle}.
+   on the euchreHandles node itself, not only on euchreHandles/{handle}.
    Like multiplayer, the Firebase SDK is only loaded when Friends (or a
    table) is opened, through the same guarded mpConnect() — solo play
    never touches the network, and any failure here only disables Friends. */
@@ -6899,7 +6970,7 @@ function frStartWatch(){
   }, function(){});
   /* The browsable directory: every enrolled handle, A–Z, kept live.
      Capped so a long list stays light; search reaches past the cap. */
-  frDb('handles').orderByKey().limitToFirst(FR_DIR_CAP).on('value', function(snap){
+  frDb('euchreHandles').orderByKey().limitToFirst(FR_DIR_CAP).on('value', function(snap){
     FR.directory=snap.val()||{};
     /* Every enrolled player gets per-player inbox watchers — the feed
        that delivers requests and invites even when a whole-inbox read
@@ -7027,35 +7098,75 @@ function frWatchDirectoryPlayers(){
 /* ---------- Claim / change my handle ---------- */
 /* The claim itself, shared by the Friends sheet (frClaim below) and the
    first-open player-name dialog: runs the unique-claim transaction on
-   handles/{h} and, on success, records the handle on this phone and in
+   euchreHandles/{h} and, on success, records the handle on this phone and in
    the player's profile, freeing any previous handle. Resolves 'ok' when
    the name is this player's, 'taken' when someone else holds it, and
-   rejects when the claim could not be attempted (no connection). */
-function frClaimHandle(h){
-  return frEnsure().then(function(){
-    return frDb('handles/'+h).transaction(function(cur){
+   rejects when the claim could not be attempted (no connection).
+   A Firebase transaction has no timeout of its own — a stalled
+   connection leaves it pending forever — so the whole attempt is
+   raced against a 30-second timer (a slow connection's cold start —
+   SDK download plus auth plus the transaction — can need most of
+   that; the SDK is also preloaded at page load to keep download time
+   out of the race). On timeout the attempt rejects and the caller
+   shows the "couldn't be saved" message, but the claim keeps running
+   underneath: a late answer is handed to the caller's onLate callback
+   instead of being dropped, so a success that lands after the timer
+   still records the name. A later retry also recovers cleanly — if
+   the timed-out transaction did commit server-side, the retry sees
+   the claim already belongs to this player and resolves 'ok'. */
+function frClaimHandle(h, onLate){
+  var raced=false;
+  var claim=frEnsure().then(function(){
+    return frDb('euchreHandles/'+h).transaction(function(cur){
       if(cur===null || cur===FR.uid) return FR.uid;
       return undefined; /* taken by someone else — abort */
     }).then(function(res){
-      if(!res || !res.committed) return 'taken';
-      var old=FR.handle;
-      FR.handle=h;
-      try{ localStorage.setItem(FR_HANDLE_KEY, h); }catch(e){}
-      frDb('profiles/'+FR.uid).set({ handle:h, name:mpMyName(), updatedAt:Date.now() }).catch(function(){});
-      if(old && old!==h){
-        frDb('handles/'+old).once('value').then(function(s){
-          if(s.val()===FR.uid) frDb('handles/'+old).set(null).catch(function(){});
-        });
+      var outcome;
+      if(!res || !res.committed) outcome='taken';
+      else {
+        var old=FR.handle;
+        FR.handle=h;
+        try{ localStorage.setItem(FR_HANDLE_KEY, h); }catch(e){}
+        frDb('profiles/'+FR.uid).set({ handle:h, name:mpMyName(), updatedAt:Date.now() }).catch(function(){});
+        if(old && old!==h){
+          frDb('euchreHandles/'+old).once('value').then(function(s){
+            if(s.val()===FR.uid) frDb('euchreHandles/'+old).set(null).catch(function(){});
+          });
+        }
+        outcome='ok';
       }
-      return 'ok';
+      /* Settled after the race already answered (timeout): hand the
+         real outcome to the caller instead of dropping it. */
+      if(raced && typeof onLate==='function'){ try{ onLate(outcome); }catch(e){} }
+      return outcome;
     });
   });
+  var timer=new Promise(function(resolve, reject){
+    setTimeout(function(){
+      if(!raced){ raced=true; reject(new Error('claim-timeout')); }
+    }, 30000);
+  });
+  return Promise.race([
+    claim.then(function(outcome){ raced=true; return outcome; }, function(err){ raced=true; throw err; }),
+    timer
+  ]);
 }
 function frClaim(){
   var h=frNorm($('frHandleInput').value);
   if(!h){ frHandleStatus('That name doesn\'t work — use 3–16 letters, numbers or underscores.'); return; }
   frHandleStatus('Checking that name…');
-  frClaimHandle(h).then(function(outcome){
+  frClaimHandle(h, function(lateOutcome){
+    /* The 30s timer already fired, but the claim has now settled for
+       real — finish it instead of dropping the result. */
+    if(lateOutcome==='ok'){
+      frHandleStatus('Your game name is @'+h+' — friends can find you by that name, by search, or in the browse list.');
+      toast('Game name claimed: @'+h+' ♠');
+      frRenderAll();
+    } else if(lateOutcome==='taken'){
+      frHandleStatus('@'+h+' is already taken by another player — the first player to claim a name keeps it. Try a different name.');
+      sndBad();
+    }
+  }).then(function(outcome){
     if(outcome==='taken'){
       frHandleStatus('@'+h+' is already taken by another player — the first player to claim a name keeps it. Try a different name.');
       sndBad();
@@ -7070,13 +7181,13 @@ function frClaim(){
 }
 /* ---------- Delete my game name ----------
    Removes BOTH records that make a name enrolled:
-     handles/{handle} -> null   (the unique claim; search and the
+     euchreHandles/{handle} -> null   (the unique claim; search and the
                                  browsable directory both read this node,
                                  so the name leaves both at once, and the
                                  freed name can be claimed by anyone)
      profiles/{uid}   -> null   (this player's own profile entry)
    The deletes use the exact same owner writes the change-name flow
-   already relies on (handles/{old} is set to null there after checking
+   already relies on (euchreHandles/{old} is set to null there after checking
    the stored uid matches), and profiles/{uid} is only ever written by
    its owner. Afterwards this player simply has no game name — the claim
    box above is how a new one gets claimed. Friends lists are left
@@ -7115,11 +7226,11 @@ function frDeleteHandle(){
   frEnsure().then(function(){
     /* Only the owner can free a name: read the claim back and delete it
        only if it still points at this player. */
-    return frDb('handles/'+h).once('value').then(function(snap){
+    return frDb('euchreHandles/'+h).once('value').then(function(snap){
       if(snap.val()!==FR.uid){
         throw new Error('claim-mismatch');
       }
-      return frDb('handles/'+h).set(null);
+      return frDb('euchreHandles/'+h).set(null);
     });
   }).then(function(){
     /* The claim is freed. Now remove the profile entry too. */
@@ -7202,7 +7313,23 @@ function welcomeNameSetBusy(busy){
   WELCOME_NAME.busy=busy;
   var s=$('welcomeNameSaveBtn'), l=$('welcomeNameLaterBtn');
   if(s) s.disabled=busy;
-  if(l) l.disabled=busy;
+  /* Later always stays enabled: a stalled save must never trap the
+     player in the dialog — they can always skip and play. */
+}
+/* Publish my current display name to my seat at a live table, if I
+   hold one — so a name that lands after I already sat down (a slow
+   claim finishing after I tapped Later and joined) still shows up on
+   the table instead of the placeholder. Mirrors the Menu → Player
+   names save. */
+function welcomeNamePublishSeat(){
+  var room=namesRoomState();
+  if(room.inRoom && typeof mpRef==='function' && MP.mySeat>=0){
+    try{
+      var myName=mpMyName();
+      mpRef('players/'+MP.mySeat).update({ name: myName }).catch(function(){});
+      if(MP.seats && MP.seats[String(MP.mySeat)]) MP.seats[String(MP.mySeat)].name=myName;
+    }catch(e){}
+  }
 }
 function welcomeNameSave(){
   if(WELCOME_NAME.busy) return;
@@ -7212,32 +7339,65 @@ function welcomeNameSave(){
   if(!h){ frSetStatus('welcomeNameStatus','That name doesn\'t work as a game name — use 3–16 letters, numbers or underscores.'); return; }
   welcomeNameSetBusy(true);
   frSetStatus('welcomeNameStatus','Saving your name…');
-  /* Set the display name in memory first, so the claimed profile
-     carries it (frClaimHandle records mpMyName(), exactly as the
-     Friends claim flow does); it is only persisted once the claim
-     succeeds, and restored if the name turns out to be taken. */
+  /* Set the display name in memory AND persist it right away, so the
+     name sticks from the moment Save is tapped: the handle claim runs
+     in the background, and a slow or failed claim must never wipe the
+     name the player just chose. Only a 'taken' verdict takes it back
+     — that name belongs to someone else. */
   var prevName=customNames.you;
   customNames.you=name;
-  frClaimHandle(h).then(function(outcome){
+  saveSettings();
+  var attempt={ done:false };
+  function applySuccess(){
+    if(attempt.done) return; attempt.done=true;
     welcomeNameSetBusy(false);
-    if(outcome==='taken'){
-      customNames.you=prevName;
-      frSetStatus('welcomeNameStatus','That name is already taken — try another one');
-      sndBad();
-      return;
-    }
+    frSetStatus('welcomeNameStatus','');
     saveSettings();
+    welcomeNamePublishSeat();
     $('welcomeNameOverlay').classList.remove('on');
     toast('Welcome, '+name+'! Friends can find you as @'+h+' ♠');
-  }).catch(function(){
+  }
+  function applyTaken(){
+    if(attempt.done) return; attempt.done=true;
     welcomeNameSetBusy(false);
     customNames.you=prevName;
+    saveSettings();
+    welcomeNamePublishSeat();
+    frSetStatus('welcomeNameStatus','That name is already taken — try another one');
+    sndBad();
+  }
+  frClaimHandle(h, function(lateOutcome){
+    /* The 30s timer already fired, but the claim has now settled for
+       real — finish it instead of dropping the result. */
+    if(lateOutcome==='ok') applySuccess();
+    else if(lateOutcome==='taken') applyTaken();
+  }).then(function(outcome){
+    if(outcome==='taken'){ applyTaken(); return; }
+    applySuccess();
+  }).catch(function(err){
+    welcomeNameSetBusy(false);
+    if(err && err.message==='claim-timeout'){
+      /* The claim is still running underneath and onLate will finish
+         it — a late success still sticks. The name stays as typed
+         (already persisted), the player can tap Later and keep
+         playing, and the seat gets the name if they join meanwhile. */
+      welcomeNamePublishSeat();
+      frSetStatus('welcomeNameStatus','Saving is taking a while — check your internet. You can tap Later and keep playing; your name will save when the connection catches up.');
+      return;
+    }
+    /* A hard failure (no connection, SDK wouldn't load): the display
+       name stays as typed and persisted — only the directory claim
+       failed, and the dialog will ask again next open so it can be
+       retried. */
+    welcomeNamePublishSeat();
     frSetStatus('welcomeNameStatus','Your name couldn\'t be saved — check your internet connection and try again, or tap Later.');
   });
 }
 $('welcomeNameSaveBtn').addEventListener('click', welcomeNameSave);
 $('welcomeNameLaterBtn').addEventListener('click', function(){
-  if(WELCOME_NAME.busy) return;
+  /* No busy guard: Later is the escape hatch while a save is in
+     flight. A claim that settles afterwards still records the name
+     (and toasts), which is correct — the player did ask for it. */
   $('welcomeNameOverlay').classList.remove('on');
 });
 $('welcomeNameInput').addEventListener('keydown', function(e){ if(e.key==='Enter') welcomeNameSave(); });
@@ -7281,7 +7441,7 @@ function frAddByHandle(){
   if(!h){ frSetStatus('frAddStatus','Type their game name — 3–16 letters, numbers or underscores.'); return; }
   frSetStatus('frAddStatus','Looking up @'+h+'…');
   frEnsure().then(function(){
-    return frDb('handles/'+h).once('value').then(function(snap){
+    return frDb('euchreHandles/'+h).once('value').then(function(snap){
       var toUid=snap.val();
       if(!toUid){ frSetStatus('frAddStatus','No player has claimed @'+h+' yet — check the spelling, try search, or browse the list above.'); return; }
       frSendRequestTo(toUid, h);
@@ -7366,14 +7526,14 @@ function frProcessDecline(fromUid, info){
   }
   frMergeInbox();
 }
-/* ---------- Search enrolled handles ---------- */
+/* ---------- Search enrolled Euchre handles ---------- */
 function frDoSearch(){
   var q=frNormLoose($('frSearchInput').value);
   var box=$('frSearchResults'); if(!box) return;
   if(q.length<2){ box.innerHTML='<p class="small muted">Type at least 2 letters to search enrolled game names.</p>'; return; }
   box.innerHTML='<p class="small muted">Searching…</p>';
   frEnsure().then(function(){
-    return frDb('handles').orderByKey().startAt(q).endAt(q+'\uf8ff').limitToFirst(FR_SEARCH_CAP).once('value');
+    return frDb('euchreHandles').orderByKey().startAt(q).endAt(q+'\uf8ff').limitToFirst(FR_SEARCH_CAP).once('value');
   }).then(function(snap){
     var val=snap.val()||{};
     var keys=Object.keys(val).sort();
