@@ -1014,6 +1014,22 @@ a.ghost-btn{text-align:center;text-decoration:none;color:var(--text);box-sizing:
   </div>
 </div>
 
+<!-- ============ PERSISTENT REQUEST POP-UP ============ -->
+<!-- One modal for every incoming request (friend request, table
+     invite, join request): it pops up on any screen and stays until
+     the player taps Accept or Decline — no auto-dismiss, no timeout.
+     Filled in by popupShow(); see the Friends script. -->
+<div class="overlay" id="popupOverlay" role="dialog" aria-modal="true" aria-label="Request waiting for you">
+  <div class="sheet">
+    <h2 id="popupTitle">Friend request</h2>
+    <p class="small muted" id="popupBody"></p>
+    <div class="menu-list" style="margin-top:14px">
+      <button class="primary" id="popupAcceptBtn" type="button">Accept</button>
+      <button id="popupDeclineBtn" type="button">Decline</button>
+    </div>
+  </div>
+</div>
+
 <div class="toast" id="toast" role="status"></div>
 
 <script>
@@ -2788,7 +2804,7 @@ document.querySelectorAll('.deck-option').forEach(function(btn){
 });
 setDeck('classic', true);
 document.querySelectorAll('.overlay').forEach(function(ov){
-  ov.addEventListener('click',function(e){ if(e.target===ov && ov.id!=='resultOverlay' && ov.id!=='joinAsOverlay' && ov.id!=='joinNameOverlay' && ov.id!=='welcomeNameOverlay' && ov.id!=='notifyOverlay'){ ov.classList.remove('on'); /* Dismissing a sheet that was covering the hand scores (chat, menu, …) by tapping outside it returns to those scores while a scored hand waits — never to the stranded empty table. */ if(ov.id==='chatOverlay'||ov.id==='menuOverlay'||ov.id==='howOverlay'||ov.id==='deckOverlay'||ov.id==='namesOverlay') reshowResultIfScoring(); } });
+  ov.addEventListener('click',function(e){ if(e.target===ov && ov.id!=='resultOverlay' && ov.id!=='joinAsOverlay' && ov.id!=='joinNameOverlay' && ov.id!=='welcomeNameOverlay' && ov.id!=='notifyOverlay' && ov.id!=='popupOverlay'){ ov.classList.remove('on'); /* Dismissing a sheet that was covering the hand scores (chat, menu, …) by tapping outside it returns to those scores while a scored hand waits — never to the stranded empty table. */ if(ov.id==='chatOverlay'||ov.id==='menuOverlay'||ov.id==='howOverlay'||ov.id==='deckOverlay'||ov.id==='namesOverlay') reshowResultIfScoring(); } });
 });
 $('dealBtn').addEventListener('click',function(){ startGame(4); });
 /* Solo only: reshuffle and start a brand-new game from the bottom of
@@ -5253,11 +5269,12 @@ function mpHostCheckJoinRequests(){
     }
     var cur=MP.joinRequests[String(s)];
     if(cur && cur.uid===info.uid) continue; /* already on screen */
-    MP.joinRequests[String(s)]={ uid:info.uid, name:cleanName(info.name)||'Player', status:'pending', pref:(info.pref==='teammate'||info.pref==='opponent') ? info.pref : null };
+    MP.joinRequests[String(s)]={ uid:info.uid, name:cleanName(info.name)||'Player', status:'pending', pref:(info.pref==='teammate'||info.pref==='opponent') ? info.pref : null, at:Date.now() };
     toast((cleanName(info.name)||'A player')+' wants to join your table ♠');
     try{ beep(880,0.09,0.05); }catch(e){}
   }
   mpRenderJoinRequests();
+  popupPump();
 }
 function mpRenderJoinRequests(){
   var bar=$('mpJoinReqBar'); if(!bar) return;
@@ -7044,6 +7061,7 @@ function frMergeInbox(){
   FR.outgoing={}; Object.assign(FR.outgoing, FR._src.outP, FR._src.outC);
   FR.friends={}; Object.assign(FR.friends, FR._src.frP, FR._src.frC);
   frRenderAll();
+  popupPump();
   answers.forEach(function(a){
     if(a.entry.accepted) frProcessAccept(a.uid, { handle:a.entry.fromHandle||'', name:a.entry.fromName||'', since:a.entry.at||0 });
     else frProcessDecline(a.uid, { at:a.entry.at||0 });
@@ -7404,6 +7422,11 @@ $('welcomeNameInput').addEventListener('keydown', function(e){ if(e.key==='Enter
 /* One check per open, just after load, once the start screen (or a
    resumed game / reconnecting table) has settled into place. */
 setTimeout(welcomeNameMaybeShow, 700);
+/* The request pop-up watches on every screen, so the Friends watch
+   starts at load (once, silently) — not only when Friends is opened.
+   A failed connection just means no pop-ups until Friends is opened;
+   solo play still works offline. */
+setTimeout(function(){ try{ frEnsure().catch(function(){}); }catch(e){} }, 1200);
 
 /* ---------- Friend requests ---------- */
 function frSendRequestTo(toUid, toHandle){
@@ -7764,6 +7787,110 @@ function frRenderBanner(){
   banner.appendChild(btns);
   banner.hidden=false;
 }
+/* ---------- Persistent request pop-up ----------
+   Theron's rule (2026-11-29): a friend request, a table invite, or a
+   join request pops up on ANY screen and STAYS there until the player
+   taps Accept or Decline — no auto-dismiss, no timeout, no Later.
+   One queue for all three kinds, oldest first; answering one shows
+   the next immediately. The game underneath keeps running: this is
+   only a DOM overlay, and every answer calls the exact existing
+   accept/decline function for that kind — no data-model change.
+   The pop-up is NOT in closeAll()'s list and is NOT backdrop-
+   dismissable, so nothing else on screen can close it; only an
+   answer (or the request vanishing at the source) dismisses it.
+   The pump runs from frMergeInbox (friend requests + table invites)
+   and from mpHostCheckJoinRequests (join requests), so any of them
+   arriving — or being answered elsewhere — re-evaluates the modal. */
+var POPUP={ current:null };
+function popupItems(){
+  var items=[];
+  Object.keys(FR.incoming||{}).forEach(function(k){
+    var r=FR.incoming[k]||{};
+    items.push({ kind:'friend', key:k, at:r.at||0, name:(cleanName(r.fromName||'')||'Player'), handle:r.fromHandle||'' });
+  });
+  Object.keys(FR.invites||{}).forEach(function(k){
+    var v=FR.invites[k]||{};
+    items.push({ kind:'invite', key:k, at:v.at||0, name:(cleanName(v.fromName||'')||'A friend'), handle:v.fromHandle||'', code:v.code||'' });
+  });
+  if(typeof MP!=='undefined' && MP && MP.active && MP.isHost && MP.joinRequests){
+    Object.keys(MP.joinRequests).forEach(function(k){
+      var r=MP.joinRequests[k];
+      if(!r || r.status!=='pending') return;
+      items.push({ kind:'join', key:k, at:r.at||0, name:r.name||'A player', seat:parseInt(k,10), pref:r.pref||null });
+    });
+  }
+  items.sort(function(a,b){ return (a.at||0)-(b.at||0); });
+  return items;
+}
+function popupShow(it){
+  POPUP.current=it;
+  var title=$('popupTitle'), body=$('popupBody'), yes=$('popupAcceptBtn'), no=$('popupDeclineBtn');
+  if(it.kind==='friend'){
+    title.textContent='💛 Friend request';
+    body.textContent=it.name+(it.handle?' (@'+it.handle+')':'')+' wants to be your friend.';
+    yes.textContent='✓ Accept'; no.textContent='Decline';
+  } else if(it.kind==='invite'){
+    title.textContent='♣ Table invite';
+    body.textContent=it.name+(it.handle?' (@'+it.handle+')':'')+' invited you to their Euchre table'+(it.code?' ('+it.code+')':'')+'. Join and you\'re at their table.';
+    yes.textContent='✓ Join their table'; no.textContent='Decline';
+  } else {
+    title.textContent='🚪 Join request';
+    body.textContent=it.name+' wants to join your table. Seat '+(it.seat+1)+' is open (the computer is playing it) — let them in and they\'re dealt in from the next hand.'
+      +(it.pref==='teammate'?' They\'d like to sit across from you as your teammate.':'')
+      +(it.pref==='opponent'?' They\'d like to sit beside you as an opponent.':'');
+    yes.textContent='✓ Let them in'; no.textContent='No room';
+  }
+  $('popupOverlay').classList.add('on');
+  try{ beep(880,0.09,0.05); }catch(e){}
+}
+function popupHide(){
+  POPUP.current=null;
+  var ov=$('popupOverlay'); if(ov) ov.classList.remove('on');
+}
+function popupPump(){
+  var items=popupItems();
+  var cur=POPUP.current;
+  if(cur){
+    var still=false;
+    for(var i=0;i<items.length;i++){ if(items[i].kind===cur.kind && items[i].key===cur.key){ still=true; break; } }
+    if(still) return; /* same request still waiting — leave it up */
+    popupHide();
+  }
+  if(!items.length){
+    /* Queue drained — the first-open name dialog may have been held
+       back by the modal; give it its chance now. */
+    try{ welcomeNameMaybeShow(); }catch(e){}
+    return;
+  }
+  popupShow(items[0]);
+}
+function popupAnswer(accept){
+  var cur=POPUP.current; if(!cur) return;
+  if(cur.kind==='friend'){
+    if(accept) frAcceptRequest(cur.key); else frDeclineRequest(cur.key);
+  } else if(cur.kind==='invite'){
+    /* Call the existing function FIRST: frAcceptInvite and
+       frDeclineInvite both read FR.invites[key] themselves (accept
+       needs the table code; decline needs it for the room's pending
+       notice), so the local copy must still be there when they run.
+       Drop the local copy right after, so the pump doesn't re-show
+       the invite before the listener echoes the server-side clear. */
+    if(accept) frAcceptInvite(cur.key); else frDeclineInvite(cur.key);
+    delete FR.invites[cur.key];
+  } else if(cur.kind==='join'){
+    if(accept) mpAcceptJoin(cur.seat); else mpDeclineJoin(cur.seat);
+  }
+  /* If the answer didn't take (e.g. the seat is held for the queue),
+     the request is still pending — leave the modal up; the toast
+     already explained why. Otherwise hide it and show the next one. */
+  var still=false, items=popupItems();
+  for(var i=0;i<items.length;i++){ if(items[i].kind===cur.kind && items[i].key===cur.key){ still=true; break; } }
+  if(still) return;
+  popupHide();
+  setTimeout(popupPump, 60);
+}
+$('popupAcceptBtn').addEventListener('click', function(){ popupAnswer(true); });
+$('popupDeclineBtn').addEventListener('click', function(){ popupAnswer(false); });
 /* ---------- Open / wiring ---------- */
 function frOpen(){
   closeAll();
