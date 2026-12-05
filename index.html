@@ -7422,6 +7422,19 @@ $('welcomeNameInput').addEventListener('keydown', function(e){ if(e.key==='Enter
 /* One check per open, just after load, once the start screen (or a
    resumed game / reconnecting table) has settled into place. */
 setTimeout(welcomeNameMaybeShow, 700);
+/* Table notifications are asked on by default: ask on first open too,
+   not only when creating/joining a table. Only when the start screen is
+   showing with no other sheet up, so this never covers the welcome-name
+   dialog or a resumed game — the create/join call sites stay as the
+   fallback. pushMaybeAsk() itself enforces once-only / denied /
+   already-on, and is a no-op where push cannot work (e.g. the
+   downloaded file copy). */
+setTimeout(function(){
+  try{
+    var s=$('startScreen');
+    if(s && s.classList.contains('on') && !document.querySelector('.overlay.on')) pushMaybeAsk();
+  }catch(e){}
+}, 1500);
 /* The request pop-up watches on every screen, so the Friends watch
    starts at load (once, silently) — not only when Friends is opened.
    A failed connection just means no pop-ups until Friends is opened;
