@@ -1005,6 +1005,7 @@ a.ghost-btn{text-align:center;text-decoration:none;color:var(--text);box-sizing:
     </div>
     <h3>🎤 Voice chat</h3>
     <p class="small muted" id="voiceStatus">Join voice chat to talk live with the table. It keeps running while you play — close this sheet and keep talking.</p>
+    <p class="small muted" id="voiceDiag"></p>
     <div class="menu-list">
       <button id="voiceJoinBtn"><span>🎤 Join voice chat</span><span class="hint">uses your microphone</span></button>
       <button id="voiceEndBtn" style="display:none"><span>🔇 End voice chat</span><span class="hint">for everyone on your phone</span></button>
@@ -6548,6 +6549,7 @@ function vcJoin(){
       if(!VC.active){ clearInterval(VC._hb); VC._hb=null; return; }
       vcAnnounce(false);
       vcSweepPeers();
+      vcShowIce();
     }, 15000);
     vcSyncUI();
     /* I am the newest arrival: offer to everyone already in voice. */
@@ -6598,6 +6600,37 @@ function vcAddLocalTracks(pc){
     if(!have[t.id]){ try{ pc.addTrack(t, VC.stream); }catch(e){} }
   });
 }
+/* Ask for fresh ICE candidates when a peer's path drops, at most once
+   every 5 seconds per peer, so a flapping connection does not spam
+   offers. Only the smaller uid restarts — the other side answers. */
+function vcMaybeRestartIce(uid, rec){
+  var now=Date.now();
+  if(rec._lastRestart && now-rec._lastRestart<5000) return;
+  rec._lastRestart=now;
+  var pc=rec.pc;
+  try{
+    pc.createOffer({ iceRestart:true }).then(function(off){
+      return pc.setLocalDescription(off);
+    }).then(function(){
+      vcSignal(uid, { kind:'offer', sdp:pc.localDescription.sdp });
+    }).catch(function(){});
+  }catch(e){}
+}
+/* Show each peer's ICE state in the chat sheet, so a silent call says
+   whether the path is down (disconnected/failed) or up (connected)
+   instead of leaving everyone guessing. */
+function vcShowIce(){
+  var el=$('voiceDiag'); if(!el) return;
+  var parts=[];
+  Object.keys(VC.pcs).forEach(function(uid){
+    var rec=VC.pcs[uid];
+    var name=cleanName((VC.people[uid]||{}).name||'')||'Player';
+    var st='?';
+    try{ st=rec.pc.iceConnectionState||'?'; }catch(e){}
+    parts.push(name+': '+st);
+  });
+  el.textContent=parts.length?('Connection: '+parts.join(' · ')):'';
+}
 function vcPeer(uid){
   if(VC.pcs[uid]) return VC.pcs[uid];
   var pc=null;
@@ -6627,22 +6660,17 @@ function vcPeer(uid){
     if(pr && typeof pr.catch==='function') pr.catch(function(){});
   };
   pc.oniceconnectionstatechange=function(){
-    if(pc.iceConnectionState==='failed'){
-      /* A failed path is not a hang-up: phone networks drop routes
-         mid-call (cell handover, NAT rebinding), and closing the
-         call here is what ended voice chats that had only just
-         started. The pair's designated side asks for fresh
-         candidates (an ICE restart); the other side answers the
-         new offer when it lands, and the call carries on. */
-      if(MP.uid<uid){
-        try{
-          pc.createOffer({ iceRestart:true }).then(function(off){
-            return pc.setLocalDescription(off);
-          }).then(function(){
-            vcSignal(uid, { kind:'offer', sdp:pc.localDescription.sdp });
-          }).catch(function(){});
-        }catch(e){}
-      }
+    vcShowIce();
+    var st=pc.iceConnectionState;
+    if(st==='failed' || st==='disconnected'){
+      /* A dropped path is not a hang-up: phone networks drop routes
+         mid-call (cell handover, NAT rebinding, a relay allocation
+         expiring), and closing the call here is what ended voice
+         chats that had only just started. The pair's designated
+         side asks for fresh candidates (an ICE restart); the other
+         side answers the new offer when it lands, and the call
+         carries on. */
+      if(MP.uid<uid) vcMaybeRestartIce(uid, rec);
     }
   };
   pc.onconnectionstatechange=function(){
