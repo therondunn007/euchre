@@ -6525,6 +6525,10 @@ function vcJoin(){
     VC.sid=String(MP.uid).slice(0,6)+'-'+Date.now().toString(36);
     VC.active=true;
     vcAnnounce(true);
+    /* The mic is ready now — any peer connection created before it
+       (their offer beat getUserMedia) still has no local track. Add
+       it, or that side of the call stays silent. */
+    Object.keys(VC.pcs).forEach(function(uid){ vcAddLocalTracks(VC.pcs[uid].pc); });
     /* Stay announced. A mobile connection flaps all the time —
        signal dip, app switch, screen off — and each flap fires the
        onDisconnect removal, so this phone silently fell out of
@@ -6581,13 +6585,31 @@ function vcLeave(silent){
   if(was && !silent) toast('Voice chat ended — text chat is still there any time.');
 }
 /* ---- Voice: the WebRTC mesh ---- */
+/* Add this phone's mic tracks to a peer connection, once per track.
+   A peer can be created before the mic stream is ready (their offer
+   arrives while getUserMedia is still pending), so the tracks have to
+   be added when the stream arrives too — otherwise that side of the
+   call is silent. */
+function vcAddLocalTracks(pc){
+  if(!VC.stream || !pc) return;
+  var have={};
+  try{ pc.getSenders().forEach(function(s){ if(s.track) have[s.track.id]=1; }); }catch(e){}
+  VC.stream.getTracks().forEach(function(t){
+    if(!have[t.id]){ try{ pc.addTrack(t, VC.stream); }catch(e){} }
+  });
+}
 function vcPeer(uid){
   if(VC.pcs[uid]) return VC.pcs[uid];
   var pc=null;
-  try{ pc=new RTCPeerConnection({ iceServers:[{ urls:'stun:stun.l.google.com:19302' },{ urls:'stun:stun1.l.google.com:19302' }] }); }catch(e){ return null; }
+  /* STUN alone cannot connect two phones behind symmetric NAT (the
+     usual case on mobile data) — the call looks joined but no audio
+     flows, because neither side can reach the other directly. A
+     TURN relay is what carries the media then. Metered's OpenRelay
+     is a free public TURN service (shared, no signup). */
+  try{ pc=new RTCPeerConnection({ iceServers:[{ urls:'stun:stun.l.google.com:19302' },{ urls:'stun:stun1.l.google.com:19302' },{ urls:'turn:openrelay.metered.ca:80', username:'openrelayproject', credential:'openrelayproject' },{ urls:'turn:openrelay.metered.ca:443', username:'openrelayproject', credential:'openrelayproject' },{ urls:'turn:openrelay.metered.ca:443?transport=tcp', username:'openrelayproject', credential:'openrelayproject' }] }); }catch(e){ return null; }
   var rec={ pc:pc, iceQ:[], remoteSet:false, audio:null, lostAt:0 };
   VC.pcs[uid]=rec;
-  if(VC.stream) VC.stream.getTracks().forEach(function(t){ try{ pc.addTrack(t, VC.stream); }catch(e){} });
+  vcAddLocalTracks(pc);
   pc.onicecandidate=function(ev){
     if(ev.candidate){
       vcSignal(uid, { kind:'ice', cand:{ candidate:ev.candidate.candidate, sdpMid:ev.candidate.sdpMid, sdpMLineIndex:ev.candidate.sdpMLineIndex } });
