@@ -1010,6 +1010,7 @@ a.ghost-btn{text-align:center;text-decoration:none;color:var(--text);box-sizing:
       <button id="voiceJoinBtn"><span>🎤 Join voice chat</span><span class="hint">uses your microphone</span></button>
       <button id="voiceEndBtn" style="display:none"><span>🔇 End voice chat</span><span class="hint">for everyone on your phone</span></button>
     </div>
+    <p class="small muted">Tip: voice plays through your earpiece — use headphones or Bluetooth for loud audio while you play.</p>
     <button class="big-btn" id="chatCloseBtn">End chat — back to the game</button>
     <p class="small muted" style="text-align:center;margin:9px 0 0">Ending chat only closes this sheet. If you're in voice chat you stay in it while you play — end it any time with the red <b>End voice chat</b> button at the table.</p>
   </div>
@@ -6365,6 +6366,8 @@ function otAskJoin(code){
    play — and for as long as it runs, the table shows a red End
    voice chat button. Ending chat (the sheet) never ends voice. */
 var VC={ active:false, sid:null, stream:null, pcs:{}, people:{}, sigWatched:{}, _hb:null, _connRef:null, _connCb:null };
+var VC_BUILD='2026-12-07c';
+var VC_EX={ joinTs:0, _playBlocked:false, _playRetryBound:false, _revives:{} };
 function mpChatWatch(){
   if(MP._chatWatching || !MP.roomRef) return;
   MP._chatWatching=true;
@@ -6498,7 +6501,28 @@ function vcSweepPeers(){
   var now=Date.now();
   Object.keys(VC.pcs).forEach(function(uid){
     var rec=VC.pcs[uid];
-    if(rec.lostAt && now-rec.lostAt>20000 && !VC.people[uid]) vcClosePeer(uid);
+    if(rec.lostAt && now-rec.lostAt>20000 && !VC.people[uid]){ vcClosePeer(uid); return; }
+    /* A peer whose path has been dead for 30+ seconds despite
+       restarts gets closed and re-offered from scratch — a dead
+       peer connection is never replaced otherwise, so the call
+       looks joined while being permanently silent. At most 3
+       automatic revives per voice session. */
+    var st='';
+    try{ st=rec.pc.iceConnectionState||''; }catch(e){}
+    if(st==='disconnected' || st==='failed'){
+      if(!rec.deadSince) rec.deadSince=now;
+      vcMaybeRestartIce(uid, rec);
+      if(now-rec.deadSince>30000){
+        var revives=(VC_EX._revives[uid]||0);
+        if(revives<3){
+          VC_EX._revives[uid]=revives+1;
+          vcClosePeer(uid);
+          if(MP.uid<uid) vcCall(uid);
+        }
+      }
+    } else if(st==='connected' || st==='completed'){
+      rec.deadSince=0;
+    }
   });
 }
 /* Write (or rewrite) this phone's voice presence, re-registering
@@ -6516,6 +6540,14 @@ function vcAnnounce(first){
 }
 function vcJoin(){
   if(VC.active || !MP.roomRef) return;
+  /* Fresh session: drop any signals left in my inbox from an earlier
+     session (a tab closed or app killed leaves them there), and
+     remember when this session started so stale signals are ignored.
+     The other phone re-offers when it sees my new presence, so
+     clearing the inbox loses nothing. */
+  VC_EX.joinTs=Date.now();
+  VC_EX._revives={};
+  if(MP.uid){ try{ mpRef('voiceSig/'+MP.uid).set(null); }catch(e){} }
   if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof RTCPeerConnection==='undefined'){
     toast('This browser cannot do voice chat — text chat still works.');
     return;
@@ -6526,6 +6558,11 @@ function vcJoin(){
     VC.sid=String(MP.uid).slice(0,6)+'-'+Date.now().toString(36);
     VC.active=true;
     vcAnnounce(true);
+    if(!VC_EX._playRetryBound){
+      VC_EX._playRetryBound=true;
+      document.addEventListener('pointerdown', vcRetryPlay);
+      document.addEventListener('touchend', vcRetryPlay);
+    }
     /* The mic is ready now — any peer connection created before it
        (their offer beat getUserMedia) still has no local track. Add
        it, or that side of the call stays silent. */
@@ -6606,8 +6643,9 @@ function vcAddLocalTracks(pc){
 function vcMaybeRestartIce(uid, rec){
   var now=Date.now();
   if(rec._lastRestart && now-rec._lastRestart<5000) return;
-  rec._lastRestart=now;
   var pc=rec.pc;
+  if(!pc || pc.signalingState!=='stable') return;
+  rec._lastRestart=now;
   try{
     pc.createOffer({ iceRestart:true }).then(function(off){
       return pc.setLocalDescription(off);
@@ -6627,9 +6665,57 @@ function vcShowIce(){
     var name=cleanName((VC.people[uid]||{}).name||'')||'Player';
     var st='?';
     try{ st=rec.pc.iceConnectionState||'?'; }catch(e){}
-    parts.push(name+': '+st);
+    parts.push(name+': '+st+(rec._via?(' via '+rec._via):''));
   });
-  el.textContent=parts.length?('Connection: '+parts.join(' · ')):'';
+  el.textContent='Voice build '+VC_BUILD+(parts.length?(' · Connection: '+parts.join(' · ')):'');
+  /* Which path is the audio on — the TURN relay or direct? Ask each
+     peer connection for its selected candidate pair. This updates
+     the line when the answer comes back. */
+  Object.keys(VC.pcs).forEach(function(uid){
+    var rec=VC.pcs[uid];
+    var pc=rec.pc;
+    if(!pc || typeof pc.getStats!=='function') return;
+    try{
+      pc.getStats().then(function(stats){
+        var localId=null, via='';
+        stats.forEach(function(r){
+          if(r.type==='candidate-pair' && (r.selected || r.nominated) && r.state==='succeeded'){ localId=r.localCandidateId; }
+        });
+        if(localId){
+          stats.forEach(function(r){
+            if(r.type==='local-candidate' && r.id===localId){
+              via=(r.candidateType==='relay')?'relay':(r.candidateType||'direct');
+            }
+          });
+        }
+        if(via && rec._via!==via){ rec._via=via; vcShowIce(); }
+      }).catch(function(){});
+    }catch(e){}
+  });
+}
+/* Play a peer's audio, retrying on the next tap if the browser blocks
+   autoplay — a single rejected play() used to mean silence forever. */
+function vcPlayAudio(a){
+  if(!a) return;
+  var pr=null;
+  try{ pr=a.play(); }catch(e){}
+  if(pr && typeof pr.catch==='function'){
+    pr.catch(function(){
+      VC_EX._playBlocked=true;
+      var st=$('voiceStatus');
+      if(st) st.textContent='Voice chat is connected — tap anywhere to hear it (your browser blocked audio until you tap).';
+    });
+  }
+}
+/* If autoplay was blocked, the next tap retries every peer's audio. */
+function vcRetryPlay(){
+  if(!VC_EX._playBlocked) return;
+  VC_EX._playBlocked=false;
+  Object.keys(VC.pcs).forEach(function(uid){
+    var rec=VC.pcs[uid];
+    if(rec.audio) vcPlayAudio(rec.audio);
+  });
+  vcSyncUI();
 }
 function vcPeer(uid){
   if(VC.pcs[uid]) return VC.pcs[uid];
@@ -6652,25 +6738,28 @@ function vcPeer(uid){
     if(!rec.audio){
       rec.audio=document.createElement('audio');
       rec.audio.autoplay=true;
+      rec.audio.playsInline=true;
       rec.audio.style.display='none';
       document.body.appendChild(rec.audio);
     }
     if(ev.streams && ev.streams[0]) rec.audio.srcObject=ev.streams[0];
-    var pr=rec.audio.play();
-    if(pr && typeof pr.catch==='function') pr.catch(function(){});
+    vcPlayAudio(rec.audio);
   };
   pc.oniceconnectionstatechange=function(){
     vcShowIce();
     var st=pc.iceConnectionState;
     if(st==='failed' || st==='disconnected'){
+      if(!rec.deadSince) rec.deadSince=Date.now();
       /* A dropped path is not a hang-up: phone networks drop routes
          mid-call (cell handover, NAT rebinding, a relay allocation
          expiring), and closing the call here is what ended voice
-         chats that had only just started. The pair's designated
-         side asks for fresh candidates (an ICE restart); the other
-         side answers the new offer when it lands, and the call
-         carries on. */
-      if(MP.uid<uid) vcMaybeRestartIce(uid, rec);
+         chats that had only just started. Either side restarts the
+         connection when it sees the drop — the simultaneous-offer
+         rollback in vcOnSignal sorts out the race if both restart
+         at once. */
+      vcMaybeRestartIce(uid, rec);
+    } else if(st==='connected' || st==='completed'){
+      rec.deadSince=0;
     }
   };
   pc.onconnectionstatechange=function(){
@@ -6688,6 +6777,10 @@ function vcSignal(toUid, msg){
 function vcCall(uid){
   var rec=vcPeer(uid); if(!rec) return;
   var pc=rec.pc;
+  /* Never offer while a negotiation is already in flight — a second,
+     conflicting offer can corrupt the one already out and leave the
+     pair connected-but-silent. */
+  if(pc.signalingState!=='stable') return;
   pc.createOffer().then(function(off){
     return pc.setLocalDescription(off);
   }).then(function(){
@@ -6706,6 +6799,9 @@ function vcWatchSignals(fromUid){
 }
 function vcOnSignal(fromUid, m){
   if(!VC.active || !m) return;
+  /* Ignore signals older than this session started — a stale offer or
+     answer replayed from the inbox would corrupt the new call. */
+  if(VC_EX.joinTs && m.ts && m.ts<VC_EX.joinTs) return;
   /* Ignore signals from an earlier voice session of the same player —
      their inbox keeps old offers, and only the live session counts. */
   var their=(VC.people||{})[fromUid];
@@ -6730,7 +6826,7 @@ function vcOnSignal(fromUid, m){
     }
   } else if(m.kind==='ice' && m.cand){
     if(rec.remoteSet) pc.addIceCandidate(m.cand).catch(function(){});
-    else rec.iceQ.push(m.cand);
+    else rec.iceQ.push({ c:m.cand, ts:Date.now() });
   }
 }
 function vcAnswer(fromUid, rec, m){
@@ -6746,7 +6842,12 @@ function vcAnswer(fromUid, rec, m){
 }
 function vcFlushIce(rec){
   var q=rec.iceQ.splice(0);
-  q.forEach(function(c){ rec.pc.addIceCandidate(c).catch(function(){}); });
+  var now=Date.now();
+  q.forEach(function(e){
+    var c=(e && e.c) ? e.c : e;
+    if(e && e.ts && now-e.ts>30000) return;
+    rec.pc.addIceCandidate(c).catch(function(){});
+  });
 }
 function vcClosePeer(uid){
   var rec=VC.pcs[uid]; if(!rec) return;
