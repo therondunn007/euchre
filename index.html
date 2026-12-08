@@ -6366,7 +6366,7 @@ function otAskJoin(code){
    play — and for as long as it runs, the table shows a red End
    voice chat button. Ending chat (the sheet) never ends voice. */
 var VC={ active:false, sid:null, stream:null, pcs:{}, people:{}, sigWatched:{}, _hb:null, _connRef:null, _connCb:null };
-var VC_BUILD='2026-12-07c';
+var VC_BUILD='2026-12-07d';
 var VC_EX={ joinTs:0, _playBlocked:false, _playRetryBound:false, _revives:{} };
 function mpChatWatch(){
   if(MP._chatWatching || !MP.roomRef) return;
@@ -6723,9 +6723,13 @@ function vcPeer(uid){
   /* STUN alone cannot connect two phones behind symmetric NAT (the
      usual case on mobile data) — the call looks joined but no audio
      flows, because neither side can reach the other directly. A
-     TURN relay is what carries the media then. Metered's OpenRelay
-     is a free public TURN service (shared, no signup). */
-  try{ pc=new RTCPeerConnection({ iceServers:[{ urls:'stun:stun.l.google.com:19302' },{ urls:'stun:stun1.l.google.com:19302' },{ urls:'turn:openrelay.metered.ca:80', username:'openrelayproject', credential:'openrelayproject' },{ urls:'turn:openrelay.metered.ca:443', username:'openrelayproject', credential:'openrelayproject' },{ urls:'turn:openrelay.metered.ca:443?transport=tcp', username:'openrelayproject', credential:'openrelayproject' }] }); }catch(e){ return null; }
+     TURN relay is what carries the media then. The browser gathers
+     candidates from every TURN server listed here in parallel, so
+     if one relay fails to allocate, the others still carry the
+     call — that is the fallback. OpenRelay (Metered) is primary;
+     Viagenie/Numb and Bistri are free public backups, and
+     AnyFirewall's TCP relay covers networks that block UDP. */
+  try{ pc=new RTCPeerConnection({ iceServers:[{ urls:'stun:stun.l.google.com:19302' },{ urls:'stun:stun1.l.google.com:19302' },{ urls:'turn:openrelay.metered.ca:80', username:'openrelayproject', credential:'openrelayproject' },{ urls:'turn:openrelay.metered.ca:443', username:'openrelayproject', credential:'openrelayproject' },{ urls:'turn:openrelay.metered.ca:443?transport=tcp', username:'openrelayproject', credential:'openrelayproject' },{ urls:'turn:numb.viagenie.ca:3478', username:'webrtc@live.com', credential:'muazkh' },{ urls:'turn:turn.bistri.com:80', username:'homeo', credential:'homeo' },{ urls:'turn:turn.anyfirewall.com:443?transport=tcp', username:'webrtc', credential:'webrtc' }] }); }catch(e){ return null; }
   var rec={ pc:pc, iceQ:[], remoteSet:false, audio:null, lostAt:0 };
   VC.pcs[uid]=rec;
   vcAddLocalTracks(pc);
