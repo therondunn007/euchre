@@ -9,7 +9,12 @@ const admin = require('firebase-admin');
 let app = null;
 function getApp() {
   if (app) return app;
-  const sa = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT || '{}');
+  if (!process.env.FIREBASE_SERVICE_ACCOUNT) {
+    const err = new Error('FIREBASE_SERVICE_ACCOUNT not configured');
+    err.code = 'push/not-configured';
+    throw err;
+  }
+  const sa = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
   app = admin.initializeApp({
     credential: admin.credential.cert(sa),
     databaseURL: 'https://spades-multiplayer-65d6c-default-rtdb.firebaseio.com',
@@ -54,21 +59,28 @@ module.exports = async (req, res) => {
     const url = 'https://euchre-omega.vercel.app/?room=' + code;
     const name = String(joinerName || 'Someone').slice(0, 40);
 
-    const tokens = [];
+    // token -> every [uid, key] copy, so duplicates send once and a
+    // dead token is pruned from every place it was saved.
+    const byToken = new Map();
+    const addToken = (uid, key, token) => {
+      if (!byToken.has(token)) byToken.set(token, []);
+      byToken.get(token).push([uid, key]);
+    };
     for (const uid of uids) {
       if (uid === joinerUid) continue;
       const tokSnap = await db.ref('pushTokens/' + uid).get();
       if (!tokSnap.exists()) continue;
       const val = tokSnap.val();
-      if (typeof val === 'string') tokens.push(val);
+      if (typeof val === 'string') addToken(uid, null, val);
       else if (val && typeof val === 'object') {
         for (const k of Object.keys(val)) {
           const t = val[k];
-          if (typeof t === 'string') tokens.push(t);
-          else if (t && typeof t.token === 'string') tokens.push(t.token);
+          if (typeof t === 'string') addToken(uid, k, t);
+          else if (t && typeof t.token === 'string') addToken(uid, k, t.token);
         }
       }
     }
+    const tokens = [...byToken.keys()];
     if (!tokens.length) return res.status(200).json({ sent: 0, reason: 'no tokens for other players' });
 
     const result = await admin.messaging().sendEachForMulticast({
@@ -77,9 +89,30 @@ module.exports = async (req, res) => {
       data: { room: code, url },
       webpush: { fcm_options: { link: url } },
     });
-    return res.status(200).json({ sent: result.successCount, failed: result.failureCount });
+    // Prune tokens FCM says are dead so the next notify does not keep
+    // trying them, and surface the first error code instead of a
+    // bare failure count nobody can act on.
+    const dead = [];
+    (result.responses || []).forEach((r, i) => {
+      const code = r.error && r.error.code;
+      if (code === 'messaging/registration-token-not-registered' ||
+          code === 'messaging/invalid-registration-token') {
+        for (const [uid, key] of byToken.get(tokens[i]) || []) {
+          dead.push(db.ref('pushTokens/' + uid + (key ? '/' + key : ''))
+            .remove().catch(() => {}));
+        }
+      }
+    });
+    await Promise.all(dead);
+    const firstErr = ((result.responses || []).find((r) => r.error) || {}).error;
+    return res.status(200).json({
+      sent: result.successCount, failed: result.failureCount, tokens: tokens.length,
+      ...(firstErr ? { reason: firstErr.code || 'send error' } : {}),
+    });
   } catch (e) {
-    console.error('notify error', e && e.message ? e.message : e);
-    return res.status(500).json({ error: 'notify failed' });
+    console.error('notify error', e && (e.code || e.message) ? (e.code || e.message) : e);
+    return res.status(500).json({
+      error: 'notify failed: ' + ((e && (e.code || e.message)) || 'unknown'),
+    });
   }
 };

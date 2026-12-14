@@ -15,7 +15,12 @@ const admin = require('firebase-admin');
 let app = null;
 function getApp() {
   if (app) return app;
-  const sa = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT || '{}');
+  if (!process.env.FIREBASE_SERVICE_ACCOUNT) {
+    const err = new Error('FIREBASE_SERVICE_ACCOUNT not configured');
+    err.code = 'push/not-configured';
+    throw err;
+  }
+  const sa = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
   app = admin.initializeApp({
     credential: admin.credential.cert(sa),
     databaseURL: 'https://spades-multiplayer-65d6c-default-rtdb.firebaseio.com',
@@ -71,21 +76,26 @@ module.exports = async (req, res) => {
     // Collect this person's tokens, keeping their push keys so dead tokens
     // can be removed afterwards.
     const tokSnap = await db.ref('pushTokens/' + uid).get();
-    const tokenPairs = [];
+    const byToken = new Map();
+    const addToken = (key, token) => {
+      if (!byToken.has(token)) byToken.set(token, []);
+      byToken.get(token).push([uid, key]);
+    };
     if (tokSnap.exists()) {
       const val = tokSnap.val();
-      if (typeof val === 'string') tokenPairs.push({ key: null, token: val });
+      if (typeof val === 'string') addToken(null, val);
       else if (val && typeof val === 'object') {
         for (const k of Object.keys(val)) {
           const t = val[k];
-          if (typeof t === 'string') tokenPairs.push({ key: k, token: t });
-          else if (t && typeof t.token === 'string') tokenPairs.push({ key: k, token: t.token });
+          if (typeof t === 'string') addToken(k, t);
+          else if (t && typeof t.token === 'string') addToken(k, t.token);
         }
       }
     }
-    if (!tokenPairs.length) return res.status(200).json({ sent: 0, reason: 'no-tokens' });
-
-    const tokens = tokenPairs.map((p) => p.token);
+    const tokens = [...byToken.keys()];
+    if (!tokens.length) {
+      return res.status(200).json({ sent: 0, failed: 0, tokens: 0, reason: 'no-tokens' });
+    }
     const result = await admin.messaging().sendEachForMulticast({
       tokens,
       notification: { title: 'A seat opened at your table', body: 'Tap to take your seat.' },
@@ -93,23 +103,29 @@ module.exports = async (req, res) => {
       webpush: { fcm_options: { link: url } },
     });
 
-    // Drop tokens FCM says are dead so the next notify doesn't keep trying them.
-    if (result.responses) {
-      const dead = [];
-      result.responses.forEach((r, i) => {
-        if (!r.success && r.error && r.error.code &&
-          (r.error.code === 'messaging/registration-token-not-registered' ||
-           r.error.code === 'messaging/invalid-registration-token')) {
-          dead.push(tokenPairs[i].key);
+    // Drop tokens FCM says are dead (every saved copy) so the next
+    // notify doesn't keep trying them.
+    const dead = [];
+    (result.responses || []).forEach((r, i) => {
+      const code = r.error && r.error.code;
+      if (code === 'messaging/registration-token-not-registered' ||
+          code === 'messaging/invalid-registration-token') {
+        for (const [u, key] of byToken.get(tokens[i]) || []) {
+          dead.push(db.ref('pushTokens/' + u + (key ? '/' + key : ''))
+            .remove().catch(() => {}));
         }
-      });
-      for (const key of dead) {
-        if (key) await db.ref('pushTokens/' + uid + '/' + key).remove().catch(() => {});
       }
-    }
-    return res.status(200).json({ sent: result.successCount, failed: result.failureCount });
+    });
+    await Promise.all(dead);
+    const firstErr = ((result.responses || []).find((r) => r.error) || {}).error;
+    return res.status(200).json({
+      sent: result.successCount, failed: result.failureCount, tokens: tokens.length,
+      ...(firstErr ? { reason: firstErr.code || 'send error' } : {}),
+    });
   } catch (e) {
-    console.error('queue-notify error', e && e.message ? e.message : e);
-    return res.status(500).json({ error: 'queue-notify failed' });
+    console.error('queue-notify error', e && (e.code || e.message) ? (e.code || e.message) : e);
+    return res.status(500).json({
+      error: 'queue-notify failed: ' + ((e && (e.code || e.message)) || 'unknown'),
+    });
   }
 };

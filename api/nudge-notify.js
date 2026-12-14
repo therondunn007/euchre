@@ -15,7 +15,12 @@ const admin = require('firebase-admin');
 let app = null;
 function getApp() {
   if (app) return app;
-  const sa = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT || '{}');
+  if (!process.env.FIREBASE_SERVICE_ACCOUNT) {
+    const err = new Error('FIREBASE_SERVICE_ACCOUNT not configured');
+    err.code = 'push/not-configured';
+    throw err;
+  }
+  const sa = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
   app = admin.initializeApp({
     credential: admin.credential.cert(sa),
     databaseURL: 'https://spades-multiplayer-65d6c-default-rtdb.firebaseio.com',
@@ -49,6 +54,8 @@ function seatOf(roomData, uid) {
 
 module.exports = async (req, res) => {
   if (req.method !== 'POST') return res.status(405).json({ error: 'POST only' });
+  let guardRef = null;
+  let db = null;
   try {
     const body = req.body || {};
     const room = body.room;
@@ -59,7 +66,7 @@ module.exports = async (req, res) => {
     }
     if (fromUid === toUid) return res.status(403).json({ error: 'cannot nudge yourself' });
 
-    const db = getApp().database();
+    db = getApp().database();
     const roomSnap = await db.ref('euchreRooms/' + room).get();
     if (!roomSnap.exists()) return res.status(404).json({ error: 'no such room' });
     const roomData = roomSnap.val();
@@ -80,7 +87,7 @@ module.exports = async (req, res) => {
     const turnKey = [pub.handNo ?? 0, pub.trickNo ?? 0, currentSeat].join('_');
 
     // One nudge per turn per nudger.
-    const guardRef = db.ref('euchreRooms/' + room + '/nudges/' + turnKey + '/' + fromUid);
+    guardRef = db.ref('euchreRooms/' + room + '/nudges/' + turnKey + '/' + fromUid);
     const guardSnap = await guardRef.get();
     if (guardSnap.exists()) {
       const prev = guardSnap.val();
@@ -94,20 +101,30 @@ module.exports = async (req, res) => {
     const code = (roomData.meta && roomData.meta.code) || room;
     const url = 'https://euchre-omega.vercel.app/?room=' + code;
 
-    const tokens = [];
+    const byToken = new Map();
+    const addToken = (key, token) => {
+      if (!byToken.has(token)) byToken.set(token, []);
+      byToken.get(token).push([toUid, key]);
+    };
     const tokSnap = await db.ref('pushTokens/' + toUid).get();
     if (tokSnap.exists()) {
       const val = tokSnap.val();
-      if (typeof val === 'string') tokens.push(val);
+      if (typeof val === 'string') addToken(null, val);
       else if (val && typeof val === 'object') {
         for (const k of Object.keys(val)) {
           const t = val[k];
-          if (typeof t === 'string') tokens.push(t);
-          else if (t && typeof t.token === 'string') tokens.push(t.token);
+          if (typeof t === 'string') addToken(k, t);
+          else if (t && typeof t.token === 'string') addToken(k, t.token);
         }
       }
     }
-    if (!tokens.length) return res.status(200).json({ sent: 0, reason: 'no tokens' });
+    const tokens = [...byToken.keys()];
+    if (!tokens.length) {
+      // No phone to push to: do not burn the one-nudge guard, so a
+      // retry can still push once they register.
+      await guardRef.remove().catch(() => {});
+      return res.status(200).json({ sent: 0, failed: 0, tokens: 0, reason: 'no tokens' });
+    }
 
     const result = await admin.messaging().sendEachForMulticast({
       tokens,
@@ -115,9 +132,29 @@ module.exports = async (req, res) => {
       data: { room: code, url, type: 'nudge', tag: 'euchre-nudge' },
       webpush: { fcm_options: { link: url } },
     });
-    return res.status(200).json({ sent: result.successCount, failed: result.failureCount });
+    const dead = [];
+    (result.responses || []).forEach((r, i) => {
+      const code = r.error && r.error.code;
+      if (code === 'messaging/registration-token-not-registered' ||
+          code === 'messaging/invalid-registration-token') {
+        for (const [uid, key] of byToken.get(tokens[i]) || []) {
+          dead.push(db.ref('pushTokens/' + uid + (key ? '/' + key : ''))
+            .remove().catch(() => {}));
+        }
+      }
+    });
+    await Promise.all(dead);
+    if (!result.successCount) await guardRef.remove().catch(() => {});
+    const firstErr = ((result.responses || []).find((r) => r.error) || {}).error;
+    return res.status(200).json({
+      sent: result.successCount, failed: result.failureCount, tokens: tokens.length,
+      ...(firstErr ? { reason: firstErr.code || 'send error' } : {}),
+    });
   } catch (e) {
-    console.error('nudge error', e && e.message ? e.message : e);
-    return res.status(500).json({ error: 'nudge failed' });
+    if (guardRef) await guardRef.remove().catch(() => {});
+    console.error('nudge error', e && (e.code || e.message) ? (e.code || e.message) : e);
+    return res.status(500).json({
+      error: 'nudge failed: ' + ((e && (e.code || e.message)) || 'unknown'),
+    });
   }
 };
