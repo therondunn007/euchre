@@ -128,9 +128,11 @@ module.exports = async (req, res) => {
 
     const result = await admin.messaging().sendEachForMulticast({
       tokens,
-      notification: { title: 'Your turn at the table', body: 'Tap to play your card.' },
-      data: { room: code, url, type: 'nudge', tag: 'euchre-nudge' },
-      webpush: { fcm_options: { link: url } },
+      // Data-only on purpose: a notification payload is auto-displayed by
+      // FCM in the background AND shown again by firebase-messaging-sw.js,
+      // which buzzed players twice for one event. Title/body ride in data;
+      // the service worker shows the single notification.
+      data: { title: 'Your turn at the table', body: 'Tap to play your card.', room: code, url, type: 'nudge', tag: 'euchre-nudge' },
     });
     const dead = [];
     (result.responses || []).forEach((r, i) => {

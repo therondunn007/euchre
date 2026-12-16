@@ -87,9 +87,11 @@ module.exports = async (req, res) => {
 
     const result = await admin.messaging().sendEachForMulticast({
       tokens,
-      notification: { title: name + ' started the game', body: 'Tap to jump in.' },
-      data: { room: code, url: url, type: 'start', hostName: name, tag: 'euchre-game-start' },
-      webpush: { fcm_options: { link: url } },
+      // Data-only on purpose: a notification payload is auto-displayed by
+      // FCM in the background AND shown again by firebase-messaging-sw.js,
+      // which buzzed players twice for one event. Title/body ride in data;
+      // the service worker shows the single notification.
+      data: { title: name + ' started the game', body: 'Tap to jump in.', room: code, url: url, type: 'start', hostName: name, tag: 'euchre-game-start' },
     });
     // Prune tokens FCM says are dead so the next notify does not keep
     // trying them, and surface the first error code instead of a
